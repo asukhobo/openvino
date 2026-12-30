@@ -4,9 +4,11 @@
 
 #include "partitioning.hpp"
 
+#include <cmath>
 #include <limits>
 #include <memory>
 #include <set>
+#include <unordered_set>
 
 #include "../logging.hpp"
 #include "../npuw_transformations/detect_causal_mask.hpp"
@@ -17,7 +19,9 @@
 #include "openvino/core/parallel.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/core/validation_util.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "openvino/pass/validate.hpp"
@@ -305,6 +309,37 @@ ov::npuw::Ensemble load_groups(const std::shared_ptr<ov::Model>& model, const st
                               std::move(repeated)};
 }
 
+// F16IC lowers f32 links between subgraphs to f16, so a link value above the f16 maximum turns into inf.
+// Models with such values in the residual stream (e.g. Gemma-3) carry ACTIVATIONS_SCALE_FACTOR in their
+// runtime options, the same factor GPU scales activations by at f16. If it is set, every F16IC link is
+// divided by it before the f16 Convert and multiplied back after the reading Convert. The factor must be
+// a power of two, so the scaling is exact except for the values it makes f16-subnormal.
+constexpr const char* F16IC_CVT_PREFIX = "Convert_f16ic_";
+
+bool is_f16ic_convert(const ov::Node* node) {
+    return ov::is_type<ov::op::v0::Convert>(node) && node->get_friendly_name().rfind(F16IC_CVT_PREFIX, 0) == 0;
+}
+
+float get_f16ic_scale(const std::shared_ptr<ov::Model>& model) {
+    const std::vector<std::string> path = {"runtime_options", ov::hint::activations_scale_factor.name()};
+    if (!model->has_rt_info(path)) {
+        return 0.f;
+    }
+    float scale = 0.f;
+    try {
+        scale = model->get_rt_info<float>(path);
+    } catch (const std::exception& e) {
+        LOG_WARN("F16IC links are not scaled, failed to read " << path.back() << ": " << e.what());
+        return 0.f;
+    }
+    int exp = 0;
+    if (!std::isfinite(scale) || scale <= 1.f || std::frexp(scale, &exp) != 0.5f) {
+        LOG_WARN("F16IC links are not scaled, " << path.back() << " = " << scale << " is not a power of two above 1");
+        return 0.f;
+    }
+    return scale;
+}
+
 class Partitioner {
 private:
     // External state - taken in the consturctor
@@ -422,7 +457,8 @@ public:
           P(_P),
           func_pipeline_type(FunctionPipelineType::FOLD),
           cfg(_cfg),
-          part_ctx(_ctx) {}
+          part_ctx(_ctx),
+          m_f16ic_scale(cfg.get<::intel_npu::NPUW_F16IC>() ? get_f16ic_scale(_model) : 0.f) {}
 
     ////////////////////////////////////////////////////////
     // Partitioning execution pipeline
@@ -456,8 +492,12 @@ public:
     void optimize(const std::string& func_name);
     void decompressionCutOff(const std::string& func_name);
 
+    // Must run on a function body before anything clones it (e.g. attention variants)
+    void scaleF16IC(const std::string& func_name);
+
     // Final steps
     void finalizeLinks();
+    void finalizeF16ICScaling();
 
 private:
     FunctionPipelineType func_pipeline_type;
@@ -467,6 +507,12 @@ private:
     std::size_t m_f16ic_counter = 0u;
 
     std::shared_ptr<ov::Node> new_f16ic_cvt(ov::Output<ov::Node> out, ov::element::Type type);
+
+    // 0 if F16IC links are not scaled
+    float m_f16ic_scale = 0.f;
+    std::unordered_set<ov::Node*> m_f16ic_scaled;  // F16IC Converts with the scaling in place
+
+    void scaleF16ICPorts(const ov::ParameterVector& params, const ov::ResultVector& results);
 };
 
 std::shared_ptr<ov::Node> Partitioner::new_f16ic_cvt(ov::Output<ov::Node> out, ov::element::Type type) {
@@ -485,8 +531,100 @@ std::shared_ptr<ov::Node> Partitioner::new_f16ic_cvt(ov::Output<ov::Node> out, o
     // unique. Again, there's no guarantee we won't see such Convert names in the
     // original model(s), but the probability is quite low here.
     auto new_src = std::make_shared<ov::op::v0::Convert>(out, type);
-    new_src->set_friendly_name("Convert_f16ic_" + std::to_string(m_f16ic_counter++));
+    new_src->set_friendly_name(F16IC_CVT_PREFIX + std::to_string(m_f16ic_counter++));
     return new_src;
+}
+
+void Partitioner::scaleF16ICPorts(const ov::ParameterVector& params, const ov::ResultVector& results) {
+    auto scale_const = [](const ov::element::Type& type, float value) {
+        return ov::op::v0::Constant::create(type, ov::Shape{}, {value});
+    };
+    for (auto&& param : params) {
+        for (auto&& reader : param->output(0).get_target_inputs()) {
+            auto* cvt = reader.get_node();
+            if (!is_f16ic_convert(cvt) || m_f16ic_scaled.count(cvt) != 0) {
+                continue;
+            }
+            const auto cvt_readers = cvt->output(0).get_target_inputs();
+            auto scale_up =
+                std::make_shared<ov::op::v1::Multiply>(cvt->output(0),
+                                                       scale_const(cvt->get_output_element_type(0), m_f16ic_scale));
+            scale_up->set_friendly_name(cvt->get_friendly_name() + "/scale_up");
+            for (auto&& cvt_reader : cvt_readers) {
+                cvt_reader.replace_source_output(scale_up);
+            }
+            m_f16ic_scaled.insert(cvt);
+        }
+    }
+    for (auto&& result : results) {
+        auto* cvt = result->get_input_node_ptr(0);
+        if (!is_f16ic_convert(cvt) || m_f16ic_scaled.count(cvt) != 0) {
+            continue;
+        }
+        auto scale_down =
+            std::make_shared<ov::op::v1::Multiply>(cvt->input_value(0),
+                                                   scale_const(cvt->get_input_element_type(0), 1.f / m_f16ic_scale));
+        scale_down->set_friendly_name(cvt->get_friendly_name() + "/scale_down");
+        cvt->input(0).replace_source_output(scale_down);
+        m_f16ic_scaled.insert(cvt);
+    }
+}
+
+void Partitioner::scaleF16IC(const std::string& func_name) {
+    if (m_f16ic_scale == 0.f) {
+        return;
+    }
+    const auto& body = P.functions.at(func_name)._model;
+    scaleF16ICPorts(body->get_parameters(), body->get_results());
+}
+
+void Partitioner::finalizeF16ICScaling() {
+    if (m_f16ic_scale == 0.f) {
+        return;
+    }
+    for (auto&& sg : P.subgraphs) {
+        if (sg._funcall.empty()) {
+            scaleF16ICPorts(sg._parameters, sg._results);
+        }
+    }
+    // Function bodies are scaled right after folding, this only covers the ones made otherwise (e.g. CWAI)
+    for (auto&& func : P.functions) {
+        scaleF16ICPorts(func.second._model->get_parameters(), func.second._model->get_results());
+    }
+
+    // Both ends of a link must agree, or the value arrives scaled by the factor
+    auto param_at = [this](const ov::npuw::LinkTo& to) {
+        const auto& sg = P.subgraphs.at(to.first);
+        return sg._funcall.empty() ? sg._parameters.at(to.second)
+                                   : P.functions.at(sg._funcall)._model->get_parameters().at(to.second);
+    };
+    auto result_at = [this](const ov::npuw::LinkFrom& from) {
+        const auto& sg = P.subgraphs.at(from.first);
+        return sg._funcall.empty() ? sg._results.at(from.second)
+                                   : P.functions.at(sg._funcall)._model->get_results().at(from.second);
+    };
+    std::size_t num_scaled = 0u;
+    for (auto&& link : P.input_to_prev_output) {
+        const auto param = param_at(link.first);
+        const auto result = result_at(link.second);
+        bool param_scaled = false;
+        for (auto&& reader : param->output(0).get_target_inputs()) {
+            param_scaled |= m_f16ic_scaled.count(reader.get_node()) != 0;
+        }
+        const bool result_scaled = m_f16ic_scaled.count(result->get_input_node_ptr(0)) != 0;
+        OPENVINO_ASSERT(param_scaled == result_scaled,
+                        "NPUW: F16IC scaling is applied to one end of link [",
+                        link.second.first,
+                        "]/",
+                        link.second.second,
+                        " -> [",
+                        link.first.first,
+                        "]/",
+                        link.first.second,
+                        " only");
+        num_scaled += param_scaled ? 1u : 0u;
+    }
+    LOG_INFO("Scaled " << num_scaled << " F16IC link(s) by 1/" << m_f16ic_scale);
 }
 
 struct Precalculated_Bound_Const {
@@ -2813,6 +2951,7 @@ ov::npuw::Partitioning ov::npuw::getPartitioning(const std::shared_ptr<ov::Model
                 p.matchParameters(func_group);
                 p.matchResults(func_group);
                 p.matchRepeatedSubgraphs(func_group);
+                p.scaleF16IC(func_group);
                 p.spatial(func_group);
                 p.attention(func_group);
                 p.optimize(func_group);
@@ -2933,5 +3072,6 @@ ov::npuw::Partitioning ov::npuw::getPartitioning(const std::shared_ptr<ov::Model
         }
     }
     p.finalizeLinks();
+    p.finalizeF16ICScaling();
     return P;
 }

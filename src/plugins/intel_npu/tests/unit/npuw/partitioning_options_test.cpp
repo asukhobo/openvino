@@ -787,6 +787,160 @@ TEST(PartitioningOptionsTest, FuseUnfoldedMergesNonFoldOnlyRepeatedBlocks) {
     EXPECT_EQ(folded, N);
 }
 
+// x -> head -> [tanh_i -> sigmoid_i] x 3 -> tail -> Result, all f32
+constexpr std::size_t kF16ICBlocks = 3u;
+
+std::shared_ptr<ov::Model> build_f16ic_chain_model(const std::string& scale_factor) {
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 4});
+    x->set_friendly_name("x");
+    std::shared_ptr<ov::Node> prev = std::make_shared<ov::op::v0::Sin>(x);
+    prev->set_friendly_name("head");
+    for (std::size_t i = 0; i < kF16ICBlocks; ++i) {
+        prev = std::make_shared<ov::op::v0::Tanh>(prev);
+        prev->set_friendly_name("tanh_" + std::to_string(i));
+        prev = std::make_shared<ov::op::v0::Sigmoid>(prev);
+        prev->set_friendly_name("sigmoid_" + std::to_string(i));
+    }
+    auto tail = std::make_shared<ov::op::v0::Abs>(prev);
+    tail->set_friendly_name("tail");
+    auto result = std::make_shared<ov::op::v0::Result>(tail);
+    result->set_friendly_name("output");
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{x});
+    if (!scale_factor.empty()) {
+        model->set_rt_info(scale_factor, "runtime_options", "ACTIVATIONS_SCALE_FACTOR");
+    }
+    return model;
+}
+
+// One group per head, block and tail; the blocks are a repeated block if `repeated` is set
+void write_f16ic_chain_plan(const std::filesystem::path& path, bool repeated) {
+    std::ofstream plan(path);
+    auto group = [&](std::size_t id, const std::vector<std::string>& layers, const std::string& rep) {
+        plan << "    <group id=\"" << id << "\" gflops=\"0\"" << (rep.empty() ? "" : " repeated=\"" + rep + "\"")
+             << ">\n"
+             << "      <input name=\"" << layers.front() << "\"/>\n"
+             << "      <output name=\"" << layers.back() << "\"/>\n";
+        for (const auto& layer : layers) {
+            plan << "      <layer name=\"" << layer << "\"/>\n";
+        }
+        plan << "    </group>\n";
+    };
+    plan << "<?xml version=\"1.0\"?>\n"
+         << "<ensemble gflops=\"0\">\n"
+         << "  <partitioning>\n";
+    group(0u, {"head"}, "");
+    for (std::size_t i = 0; i < kF16ICBlocks; ++i) {
+        group(i + 1, {"tanh_" + std::to_string(i), "sigmoid_" + std::to_string(i)}, repeated ? "blk" : "");
+    }
+    group(kF16ICBlocks + 1, {"tail"}, "");
+    plan << "  </partitioning>\n";
+    if (repeated) {
+        plan << "  <repeated>\n"
+             << "    <block id=\"blk\">\n";
+        for (const char* op : {"tanh_", "sigmoid_"}) {
+            plan << "      <match>\n";
+            for (std::size_t i = 0; i < kF16ICBlocks; ++i) {
+                plan << "        <layer name=\"" << op << i << "\"/>\n";
+            }
+            plan << "      </match>\n";
+        }
+        plan << "    </block>\n"
+             << "  </repeated>\n";
+    }
+    plan << "</ensemble>\n";
+}
+
+ov::npuw::Partitioning partition_f16ic_chain(const std::string& scale_factor, bool repeated, bool f16ic = true) {
+    const auto plan_path = make_unique_temp_path("npuw_f16ic_chain_plan", ".xml");
+    write_f16ic_chain_plan(plan_path, repeated);
+    auto cfg = make_cfg({{"NPUW_PLAN", plan_path.string()},
+                         {"NPUW_FOLD", repeated ? "YES" : "NO"},
+                         {"NPUW_F16IC", f16ic ? "YES" : "NO"}});
+    auto partitioning = ov::npuw::getPartitioning(build_f16ic_chain_model(scale_factor), cfg);
+    std::filesystem::remove(plan_path);
+    return partitioning;
+}
+
+float scalar_multiplier(const ov::Node* node) {
+    if (!ov::is_type<ov::op::v1::Multiply>(node)) {
+        return 0.f;
+    }
+    const auto factor = ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(1));
+    return factor ? factor->cast_vector<float>().at(0) : 0.f;
+}
+
+struct F16ICLink {
+    ov::element::Type type;  // of the link Parameter
+    float scale_down = 0.f;  // applied before the producer's Convert, 0 if none
+    float scale_up = 0.f;    // applied after the consumer's Convert, 0 if none
+};
+
+std::vector<F16ICLink> f16ic_links(const ov::npuw::Partitioning& partitioning) {
+    std::vector<F16ICLink> links;
+    for (const auto& [to, from] : partitioning.input_to_prev_output) {
+        const auto& sg_to = partitioning.subgraphs.at(to.first);
+        const auto& sg_from = partitioning.subgraphs.at(from.first);
+        const auto param = sg_to._funcall.empty()
+                               ? sg_to._parameters.at(to.second)
+                               : partitioning.functions.at(sg_to._funcall)._model->get_parameters().at(to.second);
+        const auto result = sg_from._funcall.empty()
+                                ? sg_from._results.at(from.second)
+                                : partitioning.functions.at(sg_from._funcall)._model->get_results().at(from.second);
+        F16ICLink link{param->get_element_type()};
+        const auto* out_cvt = result->get_input_node_ptr(0);
+        if (ov::is_type<ov::op::v0::Convert>(out_cvt)) {
+            link.scale_down = scalar_multiplier(out_cvt->get_input_node_ptr(0));
+        }
+        const auto readers = param->output(0).get_target_inputs();
+        const auto* in_cvt = readers.size() == 1u ? readers.begin()->get_node() : nullptr;
+        if (ov::is_type<ov::op::v0::Convert>(in_cvt)) {
+            const auto cvt_readers = in_cvt->output(0).get_target_inputs();
+            if (cvt_readers.size() == 1u) {
+                link.scale_up = scalar_multiplier(cvt_readers.begin()->get_node());
+            }
+        }
+        links.push_back(link);
+    }
+    return links;
+}
+
+void expect_f16ic_links_scaled(const ov::npuw::Partitioning& partitioning, float factor) {
+    const auto links = f16ic_links(partitioning);
+    ASSERT_EQ(links.size(), kF16ICBlocks + 1);
+    for (const auto& link : links) {
+        EXPECT_EQ(link.type, ov::element::f16);
+        EXPECT_EQ(link.scale_down, factor == 0.f ? 0.f : 1.f / factor);
+        EXPECT_EQ(link.scale_up, factor);
+    }
+}
+
+TEST(PartitioningOptionsTest, F16ICLinksAreScaledByActivationsScaleFactor) {
+    expect_f16ic_links_scaled(partition_f16ic_chain("8.0", /*repeated=*/false), 8.f);
+}
+
+TEST(PartitioningOptionsTest, F16ICLinksAreScaledInFoldedFunctions) {
+    const auto partitioning = partition_f16ic_chain("8.0", /*repeated=*/true);
+    ASSERT_EQ(partitioning.functions.size(), 1u);
+    expect_f16ic_links_scaled(partitioning, 8.f);
+}
+
+TEST(PartitioningOptionsTest, F16ICLinksAreNotScaledWithoutPowerOfTwoFactor) {
+    for (const char* factor : {"", "6.0", "1.0", "0.5"}) {
+        SCOPED_TRACE(std::string("ACTIVATIONS_SCALE_FACTOR=") + factor);
+        expect_f16ic_links_scaled(partition_f16ic_chain(factor, /*repeated=*/false), 0.f);
+    }
+}
+
+TEST(PartitioningOptionsTest, F32LinksAreNotScaledWithoutF16IC) {
+    const auto links = f16ic_links(partition_f16ic_chain("8.0", /*repeated=*/false, /*f16ic=*/false));
+    ASSERT_EQ(links.size(), kF16ICBlocks + 1);
+    for (const auto& link : links) {
+        EXPECT_EQ(link.type, ov::element::f32);
+        EXPECT_EQ(link.scale_down, 0.f);
+        EXPECT_EQ(link.scale_up, 0.f);
+    }
+}
+
 #ifdef NPU_PLUGIN_DEVELOPER_BUILD
 TEST(PartitioningOptionsTest, DumpFullWritesModelXmlIntoCurrentDirectory) {
     const auto temp_dir = make_unique_temp_path("npuw_dump_full_effect", "");
