@@ -13,10 +13,14 @@
 #include "intel_npu/config/config.hpp"
 #include "intel_npu/npu_private_properties.hpp"
 #include "logging.hpp"
+#include "openvino/core/validation_util.hpp"
+#include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/power.hpp"
+#include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/pass/pattern/matcher.hpp"
@@ -48,6 +52,40 @@ std::shared_ptr<ov::Node> ov::npuw::util::find_kv_cache_concat(const std::shared
         return nullptr;
     }
     return concat_node->shared_from_this();
+}
+
+std::size_t ov::npuw::util::keep_rms_inputs_in_f32(const std::shared_ptr<ov::Model>& model) {
+    // RMSNorm starts with Power(x, 2) -> ReduceMean
+    auto is_rms_input = [](const ov::Input<ov::Node>& input) {
+        const auto* power = input.get_node();
+        if (!ov::is_type<ov::op::v1::Power>(power) || input.get_index() != 0) {
+            return false;
+        }
+        const auto exponent = ov::util::get_constant_from_source(power->input_value(1));
+        if (!exponent || ov::shape_size(exponent->get_shape()) != 1 || exponent->cast_vector<float>()[0] != 2.f) {
+            return false;
+        }
+        const auto readers = power->output(0).get_target_inputs();
+        return std::any_of(readers.begin(), readers.end(), [](const ov::Input<ov::Node>& reader) {
+            return ov::is_type<ov::op::v1::ReduceMean>(reader.get_node());
+        });
+    };
+
+    std::size_t marked = 0u;
+    for (const auto& node : model->get_ordered_ops()) {
+        if (!ov::is_type<ov::op::v1::Add>(node) || node->get_output_element_type(0) != ov::element::f32) {
+            continue;
+        }
+        const auto readers = node->output(0).get_target_inputs();
+        if (std::none_of(readers.begin(), readers.end(), is_rms_input)) {
+            continue;
+        }
+        HighPrecisionAttr attr_hp;
+        attr_hp.compute_precision_type = ov::element::f32;
+        node->output(0).get_rt_info()[HighPrecisionAttr::get_type_info_static()] = attr_hp;
+        ++marked;
+    }
+    return marked;
 }
 
 bool ov::npuw::util::is_encoder_embedding_model(const std::shared_ptr<ov::Model>& model) {

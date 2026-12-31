@@ -18,6 +18,7 @@
 #include "attention.hpp"
 #include "intel_npu/config/config.hpp"
 #include "intel_npu/config/npuw.hpp"
+#include "llm_compiled_model_utils.hpp"
 #include "model_builder.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/pass/stateful_to_stateless.hpp"
@@ -785,6 +786,104 @@ TEST(PartitioningOptionsTest, FuseUnfoldedMergesNonFoldOnlyRepeatedBlocks) {
             return !sg._funcall.empty();
         });
     EXPECT_EQ(folded, N);
+}
+
+// x -> head -> residual = head + x -> RMSNorm(residual) * head -> Result, all f32.
+// The plan cuts it after residual, so both residual and head go to the second group.
+std::shared_ptr<ov::Model> build_residual_rms_model() {
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 4});
+    x->set_friendly_name("x");
+    auto head = std::make_shared<ov::op::v0::Sin>(x);
+    head->set_friendly_name("head");
+    auto residual = std::make_shared<ov::op::v1::Add>(head, x);
+    residual->set_friendly_name("residual");
+    auto pow = std::make_shared<ov::op::v1::Power>(residual,
+                                                   ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {2.f}));
+    pow->set_friendly_name("pow");
+    auto mean =
+        std::make_shared<ov::op::v1::ReduceMean>(pow,
+                                                 ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1}),
+                                                 true);
+    mean->set_friendly_name("mean");
+    auto eps =
+        std::make_shared<ov::op::v1::Add>(mean, ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {1e-6f}));
+    eps->set_friendly_name("eps");
+    auto sqrt = std::make_shared<ov::op::v0::Sqrt>(eps);
+    sqrt->set_friendly_name("sqrt");
+    auto norm = std::make_shared<ov::op::v1::Divide>(residual, sqrt);
+    norm->set_friendly_name("norm");
+    auto out = std::make_shared<ov::op::v1::Multiply>(norm, head);
+    out->set_friendly_name("out");
+    auto result = std::make_shared<ov::op::v0::Result>(out);
+    result->set_friendly_name("output");
+    return std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{x});
+}
+
+void write_residual_rms_plan(const std::filesystem::path& path) {
+    std::ofstream plan(path);
+    plan << "<?xml version=\"1.0\"?>\n"
+         << "<ensemble gflops=\"0\">\n"
+         << "  <partitioning>\n"
+         << "    <group id=\"0\" gflops=\"0\">\n"
+         << "      <input name=\"head\"/>\n"
+         << "      <input name=\"residual\"/>\n"
+         << "      <output name=\"head\"/>\n"
+         << "      <output name=\"residual\"/>\n"
+         << "      <layer name=\"head\"/>\n"
+         << "      <layer name=\"residual\"/>\n"
+         << "    </group>\n"
+         << "    <group id=\"1\" gflops=\"0\">\n"
+         << "      <input name=\"pow\"/>\n"
+         << "      <input name=\"norm\"/>\n"
+         << "      <input name=\"out\"/>\n"
+         << "      <output name=\"out\"/>\n";
+    for (const char* layer : {"pow", "mean", "eps", "sqrt", "norm", "out"}) {
+        plan << "      <layer name=\"" << layer << "\"/>\n";
+    }
+    plan << "    </group>\n"
+         << "  </partitioning>\n"
+         << "</ensemble>\n";
+}
+
+bool has_high_precision_attr(const ov::Output<ov::Node>& output) {
+    return output.get_rt_info().count(ov::npuw::util::HighPrecisionAttr::get_type_info_static()) != 0;
+}
+
+TEST(PartitioningOptionsTest, RmsInputsAreMarkedHighPrecision) {
+    auto model = build_residual_rms_model();
+    EXPECT_EQ(ov::npuw::util::keep_rms_inputs_in_f32(model), 1u);
+    for (const auto& node : model->get_ordered_ops()) {
+        SCOPED_TRACE(node->get_friendly_name());
+        // The eps Add inside RMSNorm is not an RMSNorm input
+        EXPECT_EQ(has_high_precision_attr(node->output(0)), node->get_friendly_name() == "residual");
+    }
+}
+
+TEST(PartitioningOptionsTest, F16ICKeepsRmsInputLinksInF32) {
+    auto model = build_residual_rms_model();
+    ov::npuw::util::keep_rms_inputs_in_f32(model);
+
+    const auto plan_path = make_unique_temp_path("npuw_residual_rms_plan", ".xml");
+    write_residual_rms_plan(plan_path);
+    auto cfg = make_cfg({{"NPUW_PLAN", plan_path.string()}, {"NPUW_F16IC", "YES"}});
+    const auto partitioning = ov::npuw::getPartitioning(model, cfg);
+    std::filesystem::remove(plan_path);
+
+    ASSERT_EQ(partitioning.subgraphs.size(), 2u);
+    std::size_t links = 0u;
+    for (const auto& [to, from] : partitioning.input_to_prev_output) {
+        ASSERT_EQ(to.first, 1u);
+        ++links;
+        const auto& param = partitioning.subgraphs[1]._parameters.at(to.second);
+        const auto readers = param->output(0).get_target_inputs();
+        const bool reads_residual = std::any_of(readers.begin(), readers.end(), [](const ov::Input<ov::Node>& in) {
+            return in.get_node()->get_friendly_name() == "pow";
+        });
+        SCOPED_TRACE(reads_residual ? "residual" : "head");
+        // The residual link stays f32, the head link is still lowered by F16IC
+        EXPECT_EQ(param->get_element_type(), reads_residual ? ov::element::f32 : ov::element::f16);
+    }
+    EXPECT_EQ(links, 2u);
 }
 
 #ifdef NPU_PLUGIN_DEVELOPER_BUILD

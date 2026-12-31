@@ -1038,6 +1038,10 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         ov::npuw::BroadcastU2ZeroPoint().run_on_model(lm_head_model);
     }
 
+    // Before the clone, so the prefill and generate models both keep these links in f32
+    const auto num_rms_inputs = ov::npuw::util::keep_rms_inputs_in_f32(kvcache_model);
+    LOG_DEBUG("Kept " << num_rms_inputs << " RMSNorm input(s) in f32 on F16IC links.");
+
     LOG_DEBUG("Creating prefill model as clone of transformed kvcache one.");
     auto prefill_model = kvcache_model->clone();
     prefill_model->set_friendly_name(kvcache_model->get_friendly_name() + "_prefill");

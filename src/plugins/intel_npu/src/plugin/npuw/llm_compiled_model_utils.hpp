@@ -39,6 +39,12 @@ bool has_input(const std::shared_ptr<ov::Model>& model, const std::string& name)
 // instead of two that have to be kept in step by hand.
 std::shared_ptr<ov::Node> find_kv_cache_concat(const std::shared_ptr<ov::Node>& sdpa);
 
+// Marks the f32 outputs of the Add layers that feed an RMSNorm with HighPrecisionAttr, so F16IC keeps
+// the links between subgraphs that carry them in f32. These Adds (the residual stream) are computed in
+// higher precision (Add_BeforeRMSNorm) and may not fit f16, e.g. ~100k in Gemma-3, where an f16 link
+// turns the value into inf. Returns the number of marked outputs.
+std::size_t keep_rms_inputs_in_f32(const std::shared_ptr<ov::Model>& model);
+
 // Returns true for a non-autoregressive (bidirectional encoder, e.g. BERT) text-embedding
 // model: one that has ScaledDotProductAttention but none of the KV-cache concat pattern that
 // the Qwen3-Embedding-style path needs in order to reconstruct a prefill/KV model.
